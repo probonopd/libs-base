@@ -1,0 +1,108 @@
+#import <Foundation/Foundation.h>
+#import "ObjectTesting.h"
+
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+#if	__has_feature(blocks)
+static unsigned	freed = 0;
+
+@interface	Token : NSObject
+@end
+
+@implementation	Token
+- (void) dealloc
+{
+  freed++;
+  [super dealloc];
+}
+@end
+
+static int	seen = 0;
+static unsigned	calls = 0;
+
+/* The block, and the variables it uses, are gone when this returns unless
+ * the task has a copy.
+ */
+static NSTask * __attribute__((noinline))
+launch(NSString *path, int value, Token *token)
+{
+  int	number = value;
+
+  return [NSTask launchedTaskWithExecutableURL: [NSURL fileURLWithPath: path]
+    arguments: [NSArray array]
+    error: 0
+    terminationHandler: ^(void){
+      calls++;
+      if ([token isKindOfClass: [Token class]])
+	{
+	  seen = number;
+	}
+    }];
+}
+
+/* Overwrites the part of the stack which launch() used.
+ */
+static int __attribute__((noinline))
+overwrite(int value)
+{
+  volatile char	buf[4096];
+  int		i;
+
+  for (i = 0; i < (int)sizeof(buf); i++)
+    {
+      buf[i] = (char)value;
+    }
+  return buf[value];
+}
+#endif
+
+int
+main()
+{
+  NSAutoreleasePool	*arp = [NSAutoreleasePool new];
+
+#if	__has_feature(blocks)
+  NSAutoreleasePool	*pool;
+  NSString		*path;
+  NSTask		*task;
+  NSError		*error;
+  Token			*token;
+
+  path = [[[[NSFileManager defaultManager] currentDirectoryPath]
+    stringByAppendingPathComponent: @"Helpers"]
+    stringByAppendingPathComponent: @"obj"];
+#if defined(_WIN32)
+  path = [path stringByAppendingPathComponent: @"testsimple.exe"];
+#else
+  path = [path stringByAppendingPathComponent: @"testsimple"];
+#endif
+
+  error = nil;
+  PASS_RUNS(task = [NSTask launchedTaskWithExecutableURL:
+    [NSURL fileURLWithPath: @"/no/such/program"]
+    arguments: [NSArray array]
+    error: &error
+    terminationHandler: ^(void){ calls++; }];,
+    "a task which can not be launched raises no exception")
+  PASS(nil == task && nil != error, "it gives no task, and an error")
+
+  pool = [NSAutoreleasePool new];
+  token = [Token new];
+  task = launch(path, 42, token);
+  [token release];
+  overwrite(0);
+  PASS(0 == freed, "the task keeps what its termination handler uses")
+  if (0 == freed)
+    {
+      [task waitUntilExit];
+      PASS(1 == calls, "the termination handler is called once (%u)", calls)
+      PASS(42 == seen, "it has its variables when it is called (%d)", seen)
+    }
+  [pool release];
+  PASS(1 == freed, "the termination handler is freed")
+#endif
+  [arp release];
+  return 0;
+}

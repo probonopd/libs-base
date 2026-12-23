@@ -330,6 +330,10 @@ pty_slave(const char* name)
   RELEASE(_standardInput);
   RELEASE(_standardOutput);
   RELEASE(_launchingThread);
+  if (_handler != NULL)
+    {
+      Block_release(_handler);
+    }
   [super dealloc];
 }
 
@@ -920,13 +924,22 @@ pty_slave(const char* name)
   error: (NSError **)error 
   terminationHandler: (GSTaskTerminationHandler)terminationHandler
 {
-  NSTask	*task = [self launchedTaskWithLaunchPath: [url path]
-					       arguments: arguments];
-  task->_handler = terminationHandler;
+  NSTask	*task = AUTORELEASE([self new]);
+
+  [task setLaunchPath: [url path]];
+  [task setArguments: arguments];
+  if (terminationHandler != NULL)
+    {
+      task->_handler = Block_copy(terminationHandler);
+    }
   if (error)
     {
       *error = nil;
-     } 
+    }
+  if (NO == [task launchAndReturnError: error])
+    {
+      return nil;
+    }
   return task;
 }
 
@@ -1047,7 +1060,11 @@ pty_slave(const char* name)
 
   if (_handler != NULL)
     {
-      CALL_BLOCK_NO_ARGS(_handler);
+      GSTaskTerminationHandler	handler = _handler;
+
+      _handler = NULL;
+      CALL_BLOCK_NO_ARGS(handler);
+      Block_release(handler);
     }
 }
 
