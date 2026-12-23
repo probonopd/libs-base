@@ -86,9 +86,10 @@
 #include <sys/param.h>
 #endif
 
-#if defined(__linux__) && !defined(_WIN32) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
-/* posix_spawn is available on Linux, and we need glibc > 2.28 for:
+#if defined(__linux__) && !defined(_WIN32) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+/* posix_spawn is available on Linux, and we need glibc > 2.33 for:
  * - posix_spawn_file_actions_addchdir_np() which was added in glibc 2.29
+ * - posix_spawn_file_actions_addclosefrom_np() which was added in glibc 2.34
  */
 #include <spawn.h>
 #define USE_POSIX_SPAWN 1
@@ -1746,17 +1747,17 @@ GSPrivateCheckTasks()
   edesc = [hdl fileDescriptor];
 
 #if defined(USE_POSIX_SPAWN)
-  /* On Linux with glibc > 2.28, use posix_spawn instead of fork() as fork()
+  /* On Linux with glibc > 2.33, use posix_spawn instead of fork() as fork()
    * is inherently unstable in a multithreaded environment. posix_spawn provides
    * a safer alternative that doesn't duplicate the entire process memory space.
    * 
-   * Note: We require glibc > 2.28 because we need:
+   * Note: We require glibc > 2.33 because we need:
    * - posix_spawn_file_actions_addchdir_np() (added in glibc 2.29)
+   * - posix_spawn_file_actions_addclosefrom_np() (added in glibc 2.34)
    */
   {
     posix_spawn_file_actions_t	file_actions;
     posix_spawnattr_t		attr;
-    short			flags;
     sigset_t 			default_signals;
     sigset_t                    child_mask;
     int 			spawn_result;
@@ -1764,34 +1765,24 @@ GSPrivateCheckTasks()
     /* Initialize spawn attributes and file actions */
     if (posix_spawn_file_actions_init(&file_actions) != 0)
       {
-        if (error)
-          {
-            *error = [NSError _last];
-          }
-        return NO;
+        goto use_fork_implementation;
       }
 
-    if (posix_spawnattr_init(&attr) != 0)
+    spawn_result = posix_spawnattr_init(&attr);
+    if (spawn_result != 0)
       {
         posix_spawn_file_actions_destroy(&file_actions);
-        if (error)
-          {
-            *error = [NSError _last];
-          }
-        return NO;
+        goto use_fork_implementation;
       }
 
-    /* Set flags to create a new process group and reset signals.
-     * POSIX_SPAWN_SETSID detaches from controlling terminal (like setsid()).
-     * It's reliably supported in glibc 2.26+ (2017).
+    /* Set flags to create a new session and reset signals.
+     * POSIX_SPAWN_SETSID detaches from controlling terminal (like setsid()),
+     * and makes the child the leader of a new process group.  It can not be
+     * combined with POSIX_SPAWN_SETPGROUP, because setpgid() fails with EPERM
+     * for a session leader.
      */
-    flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF
-      | POSIX_SPAWN_SETSIGMASK;
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
-    flags |= POSIX_SPAWN_SETSID;
-#endif
-    posix_spawnattr_setflags(&attr, flags);
-    posix_spawnattr_setpgroup(&attr, 0);  /* 0 = new process group */
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID
+      | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
 
     /* Reset all signals to default */
     sigfillset(&default_signals);
@@ -1806,26 +1797,17 @@ GSPrivateCheckTasks()
 
     if (_usePseudoTerminal == YES)
       {
-        int s;
-        s = pty_slave(slave_name);
-        if (s < 0)
+        spawn_result = posix_spawn_file_actions_addopen(&file_actions,
+          0, slave_name, O_RDWR, 0);
+        if (0 == spawn_result)
           {
-            posix_spawn_file_actions_destroy(&file_actions);
-            posix_spawnattr_destroy(&attr);
-            if (error)
-              {
-                *error = [NSError _last];
-              }
-            return NO;
+            spawn_result
+              = posix_spawn_file_actions_adddup2(&file_actions, 0, 1);
           }
-
-        /* Set up stdin, stdout and stderr using file actions */
-        posix_spawn_file_actions_adddup2(&file_actions, s, 0);
-        posix_spawn_file_actions_adddup2(&file_actions, s, 1);
-        posix_spawn_file_actions_adddup2(&file_actions, s, 2);
-        if (s != 0 && s != 1 && s != 2)
+        if (0 == spawn_result)
           {
-            posix_spawn_file_actions_addclose(&file_actions, s);
+            spawn_result
+              = posix_spawn_file_actions_adddup2(&file_actions, 0, 2);
           }
       }
     else
@@ -1833,74 +1815,60 @@ GSPrivateCheckTasks()
         /* Set up stdin, stdout and stderr by duplicating descriptors */
         if (idesc != 0)
           {
-            posix_spawn_file_actions_adddup2(&file_actions, idesc, 0);
+            spawn_result
+              = posix_spawn_file_actions_adddup2(&file_actions, idesc, 0);
           }
-        if (odesc != 1)
+        if (0 == spawn_result && odesc != 1)
           {
-            posix_spawn_file_actions_adddup2(&file_actions, odesc, 1);
+            spawn_result
+              = posix_spawn_file_actions_adddup2(&file_actions, odesc, 1);
           }
-        if (edesc != 2)
+        if (0 == spawn_result && edesc != 2)
           {
-            posix_spawn_file_actions_adddup2(&file_actions, edesc, 2);
+            spawn_result
+              = posix_spawn_file_actions_adddup2(&file_actions, edesc, 2);
           }
       }
 
     /* Close file descriptors we don't need in the child */
-    for (i = 3; i < NOFILE && i < 256; i++)
+    if (0 == spawn_result)
       {
-        posix_spawn_file_actions_addclose(&file_actions, i);
+        spawn_result
+          = posix_spawn_file_actions_addclosefrom_np(&file_actions, 3);
       }
 
     /* Change working directory for the spawned process.
      * This uses a GNU extension available in glibc 2.29+ (2019).
-     * If building on an older system, this will require updating glibc
-     * or falling back to fork() implementation.
      */
-    if (posix_spawn_file_actions_addchdir_np(&file_actions, path) != 0)
+    if (0 == spawn_result)
       {
-        posix_spawn_file_actions_destroy(&file_actions);
-        posix_spawnattr_destroy(&attr);
-        if (error)
-          {
-            *error = [NSError _last];
-          }
-        return NO;
+        spawn_result
+          = posix_spawn_file_actions_addchdir_np(&file_actions, path);
       }
 
     /* Spawn the process */
-    [tasksLock lock];
-    spawn_result = posix_spawn(&pid, executable, &file_actions, &attr,
-                               (char* const*)args, (char* const*)envl);
-    if (spawn_result != 0)
+    if (0 == spawn_result)
       {
-        [tasksLock unlock];
+        [tasksLock lock];
+        spawn_result = posix_spawn(&pid, executable, &file_actions, &attr,
+                                   (char* const*)args, (char* const*)envl);
+        if (spawn_result != 0)
+          {
+            [tasksLock unlock];
+          }
       }
-
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
-    /* If POSIX_SPAWN_SETSID failed (e.g., in containers), fall back to fork()
-     * which can use TIOCNOTTY ioctl to detach from the controlling terminal.
-     * This provides compatibility with the original behavior.
-     */
-    if (spawn_result == EINVAL || spawn_result == EPERM)
-      {
-        /* Clean up and fall through to fork() implementation */
-        posix_spawn_file_actions_destroy(&file_actions);
-        posix_spawnattr_destroy(&attr);
-        goto use_fork_implementation;
-      }
-#endif
 
     /* Clean up spawn structures */
     posix_spawn_file_actions_destroy(&file_actions);
     posix_spawnattr_destroy(&attr);
 
+    /* If posix_spawn() failed (e.g., in containers), fall back to fork()
+     * which can use TIOCNOTTY ioctl to detach from the controlling terminal.
+     * This provides compatibility with the original behavior.
+     */
     if (spawn_result != 0)
       {
-        if (error)
-          {
-            *error = [NSError _last];
-          }
-        return NO;
+        goto use_fork_implementation;
       }
   }
   
